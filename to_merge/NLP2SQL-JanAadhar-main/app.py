@@ -1,24 +1,29 @@
 from __future__ import annotations
 
 import argparse
+import functools
+import re
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from config.settings import settings
 from database.excel_importer import import_excel_dataset
 from database.query_results import execute_select_preview
-from database.sample_data import seed_demo_data
 from embeddings.faiss_store import FaissSchemaStore
 from llm.ollama_client import OllamaModelManager, OllamaSqlGenerator
 from normalization.query_normalizer import normalize_query
+from normalization.fuzzy_match import is_fuzzy_intent, extract_fuzzy_target
 from optimization.query_optimizer import OptimizationReport, QueryOptimizer
 from prompting.prompt_builder import PromptBuilder
 from retrieval.schema_retriever import SchemaRetriever
 from validation.sql_validator import SQLValidator
+from retrieval.few_shot_retriever import FaissFewShotStore, FewShotRetriever
+from caching.semantic_cache import FaissCacheStore, SemanticCache
 
 from database.schema_metadata import RAJASTHAN_DISTRICTS_41
 
 # ── Module-level lookups ─────────────────────────────────────────────────────
-# Pre-built for O(1) access inside _post_process_sql on every call.
 _DISTRICTS_LOWER    = {d.lower() for d in RAJASTHAN_DISTRICTS_41}
 _DISTRICT_CANONICAL = {d.lower(): d for d in RAJASTHAN_DISTRICTS_41}
 
@@ -28,9 +33,27 @@ _NO_BANK_WORDS = [
     "no account", "unbanked", "without account",
 ]
 
-# Phrases that signal the user explicitly asked about member_type
-_MEMBER_TYPE_WORDS = [
-    "regular member", "mem type", "member type", "hof", "head of family",
+_CASTE_GROUPS = [
+    {"rajput", "rajpoot", "राजपूत"},
+    {"jat", "जाट"},
+    {"mina", "meena", "मीना"},
+    {"brahman", "brahmin", "brahaman", "bhraman", "bharmn", "ब्राह्मण", "ब्राहम्ण"},
+    {"bairwa", "berwa", "बैरवा"},
+    {"gurjar", "gujar", "गुर्जर"},
+    {"bazigar", "बाजीगर"},
+    {"dhobi", "धोबी"},
+    {"darzi", "दर्जी"},
+    {"fakir", "फकीर"},
+    {"valmiki", "balmiki", "वाल्मीकि"},
+    {"chhipa", "chhippa", "छीपा"},
+    {"daroga", "दरोगा"},
+    {"jain", "जैन"},
+    {"dangi", "डांगी"},
+    {"deshwali", "देशवाली"},
+    {"sindhi", "सिंधी"},
+    {"arai", "अराई"},
+    {"agrawal", "agarwal", "अग्रवाल"},
+    {"mahajan", "महाजन"}
 ]
 
 
@@ -45,76 +68,246 @@ class PipelineOutput:
     confidence: float
     validation_errors: list[str]
     optimization: OptimizationReport | None
+    is_fuzzy: bool = False
+    fuzzy_target: str | None = None
+    source: str = "llm"
 
 
-def _post_process_sql(sql: str) -> str:
+@functools.lru_cache(maxsize=64)
+def _replace_outside_quotes(pattern_word: str, replacement: str, text: str) -> str:
     """
-    Post-process LLM-generated SQL to fix predictable systematic errors:
-    1. Free-text columns: always use LIKE for partial matching
-    2. bank_name: always case-insensitive via UPPER()
-    3. Categorical casing: normalize all variants of gender, caste_category, marital_status
-    4. education: fix the 'illiterate' lowercase anomaly; LIKE for all others
-    5. is_rural: map text/boolean to integer 0 or 1
-    6. District casing: fix case of known Rajasthan district names
-    7. District redirect: non-district locations → block OR village search
+    Replace whole word pattern_word with replacement in text, but ONLY outside
+    of single-quoted or double-quoted string literals.
+    Uses lru_cache so the compiled regex is reused across calls with the same pattern_word.
     """
-    import re
+    regex = re.compile(rf"('[^']*'|\"[^\"]*\")|\b{pattern_word}\b", re.IGNORECASE)
+    return regex.sub(lambda m: m.group(1) if m.group(1) is not None else replacement, text)
 
-    # ── Step 1: Free-text columns → LIKE '%val%' ─────────────────────────────
-    # Exact '=' will fail for names, castes, villages, occupations etc. because
-    # the DB has mixed casing, full names with suffixes, and spelling variants.
+
+# ── Pre-compiled patterns for _post_process_sql ───────────────────────────────
+_RE_MEMBER_TABLE = [
+    (re.compile(r"\bmember\.member_name\b", re.IGNORECASE), "name_en"),
+    (re.compile(r"\bmember\.father_name\b", re.IGNORECASE), "father_name_en"),
+    (re.compile(r"\bmember\.mother_name\b", re.IGNORECASE), "mother_name_en"),
+    (re.compile(r"\bmember\.spouse_name\b", re.IGNORECASE), "spouce_name_en"),
+    (re.compile(r"\bmember\.date_of_birth\b", re.IGNORECASE), "dob"),
+    (re.compile(r"\bmember\.mobile_number\b", re.IGNORECASE), "mobile_no"),
+    (re.compile(r"\bbank_details\.bank_name\b", re.IGNORECASE), "bank"),
+    (re.compile(r"\bbank_details\.bank_account\b", re.IGNORECASE), "account_no"),
+    (re.compile(r"\bbank_details\.ifsc_code\b", re.IGNORECASE), "ifsc_code"),
+    (re.compile(r"\bfamily\.district\b", re.IGNORECASE), "district_name_eng"),
+    (re.compile(r"\bfamily\.city\b", re.IGNORECASE), "city_name_eng"),
+    (re.compile(r"\bfamily\.block\b", re.IGNORECASE), "block_name_eng"),
+    (re.compile(r"\bfamily\.gram_panchayat\b", re.IGNORECASE), "gp_name_eng"),
+    (re.compile(r"\bfamily\.village\b", re.IGNORECASE), "vill_name_eng"),
+    (re.compile(r"\bfamily\.ward\b", re.IGNORECASE), "ward_name_eng"),
+    (re.compile(r"\bfamily\.is_rural\b", re.IGNORECASE), "is_rural"),
+    (re.compile(r"\bfamily\.jan_aadhaar_number\b", re.IGNORECASE), "enrollment_id"),
+    (re.compile(r"\bmember\.jan_aadhaar_member_id\b", re.IGNORECASE), "jan_aadhaar_member_id"),
+]
+_RE_MULTI_TABLE_PREFIX = re.compile(r"\b(?:member|family|bank_details)\.(\w+)\b", re.IGNORECASE)
+_FREE_TEXT_COLS = (
+    "name_en|father_name_en|mother_name_en|spouce_name_en"
+    "|caste|city_name_eng|block_name_eng|gp_name_eng|vill_name_eng|occupation"
+)
+_RE_FREE_TEXT_SQ = re.compile(rf"\b({_FREE_TEXT_COLS})\s*=\s*'([^']+)'", re.IGNORECASE)
+_RE_FREE_TEXT_DQ = re.compile(rf'\b({_FREE_TEXT_COLS})\s*=\s*"([^"]+)"', re.IGNORECASE)
+_NAME_COLS_FUZZY = "name_en|father_name_en|mother_name_en|spouce_name_en"
+_RE_NAME_FUZZY = re.compile(rf"\b({_NAME_COLS_FUZZY})\s+LIKE\s+'%?([^'%]+)%?'", re.IGNORECASE)
+_RE_CASTE_IN = re.compile(r"\b(caste)\s+IN\s+\(([^)]+)\)", re.IGNORECASE)
+_RE_CASTE_LIKE = re.compile(r"\b(caste)\s+LIKE\s+'%?([^'%]+)%?'", re.IGNORECASE)
+_RE_BANK_EQ = re.compile(r"\b(bank)\s*=\s*'([^']+)'", re.IGNORECASE)
+_RE_BANK_LIKE1 = re.compile(r"\b(bank)\s*LIKE\s*'%([^'%]+)%'", re.IGNORECASE)
+_RE_BANK_LIKE2 = re.compile(r"\b(bank)\s*LIKE\s*'([^'%]+)'", re.IGNORECASE)
+_RE_BANK_IN = re.compile(r"\b(bank)\s+IN\s+\(([^)]+)\)", re.IGNORECASE)
+_CAT_COLS = r"gender|caste_category|marital_status"
+_RE_CAT_EQ_SQ = re.compile(rf"\b({_CAT_COLS})\s*=\s*'([^']+)'", re.IGNORECASE)
+_RE_CAT_EQ_DQ = re.compile(rf'\b({_CAT_COLS})\s*=\s*"([^"]+)"', re.IGNORECASE)
+_RE_CAT_IN = re.compile(rf"\b({_CAT_COLS})\s+IN\s+\(([^)]+)\)", re.IGNORECASE)
+_RE_GENDER_LIKE = re.compile(r"\b(gender)\s+LIKE\s+'%?(Male|Female)%?'", re.IGNORECASE)
+_RE_CAT_CAT_LIKE = re.compile(r"\b(caste_category)\s+LIKE\s+'%?(SC|ST|OBC|GEN)%?'", re.IGNORECASE)
+_RE_MARITAL_LIKE = re.compile(r"\b(marital_status)\s+LIKE\s+'%?(Married|Unmarried|Widow)%?'", re.IGNORECASE)
+_RE_EDU_EQ = re.compile(r"\b(education)\s*=\s*'([^']*?)'", re.IGNORECASE)
+_RE_IS_RURAL = re.compile(r"\b(is_rural)\s*(?:=|LIKE)\s*['\"]?(\w+)['\"]?", re.IGNORECASE)
+_RE_DISTRICT_EQ_SQ = re.compile(r"\b(district_name_eng)\s*=\s*'([^']+)'", re.IGNORECASE)
+_RE_DISTRICT_EQ_DQ = re.compile(r'\b(district_name_eng)\s*=\s*"([^"]+)"', re.IGNORECASE)
+_RE_DISTRICT_LIKE = re.compile(r"\b(district_name_eng)\s+LIKE\s+'%?([^'%]+?)%?'", re.IGNORECASE)
+_RE_DISTRICT_IN = re.compile(r"\b(district_name_eng)\s+IN\s+\(([^)]+)\)", re.IGNORECASE)
+_RE_DISTRICT_REDIRECT = re.compile(
+    r"\bdistrict_name_eng\s*(?:=\s*'([^']+)'|LIKE\s*'%([^'%]+)%')"
+)
+_RE_COUNT_MEMBER = re.compile(r"COUNT\s*\(\s*member_id\s*\)", re.IGNORECASE)
+_RE_FAMILY_COUNT = re.compile(r"COUNT\(\*\)\s+AS\s+family_count", re.IGNORECASE)
+_RE_BANK_ACCOUNT_NO = re.compile(r"\bbank_account_number\b", re.IGNORECASE)
+_RE_BANK_ACCOUNT_NO2 = re.compile(r"\bbank_account_no\b", re.IGNORECASE)
+_RE_BANK_ACCOUNT = re.compile(r"\bbank_account\b", re.IGNORECASE)
+_RE_QUOTED_VAL = re.compile(r"'([^']+)'|\"([^\"]+)\"")
+
+# ── Pre-compiled patterns for _fix_no_bank_sql ────────────────────────────────
+_RE_BANK_IS_NULL = re.compile(r"\bbank\s+is\s+null\b", re.IGNORECASE)
+_RE_BANK_DETAILS_ID = re.compile(r"\bbank_details\.bank_id\s+is\s+null\b", re.IGNORECASE)
+_RE_MEMBER_ID_NULL = re.compile(r"\bmember\.member_id\s+is\s+null\b", re.IGNORECASE)
+_RE_WHERE_KW = re.compile(r"\bWHERE\b", re.IGNORECASE)
+_RE_CLAUSE_KW = re.compile(r"\b(GROUP\s+BY|ORDER\s+BY|LIMIT)\b", re.IGNORECASE)
+
+# ── Pre-compiled patterns for _fix_education_sql ─────────────────────────────
+_RE_EDU_ABOVE = re.compile(r"\band\s+above\b|\bor\s+above\b|\band\s+higher\b|\bor\s+more\b")
+_RE_EDU_BELOW = re.compile(r"\band\s+below\b|\bor\s+below\b|\band\s+lower\b|\bor\s+less\b")
+_RE_EDU_BROAD_LIKE = re.compile(
+    r"(?:LOWER\s*\(\s*education\s*\)|education)\s+LIKE\s+'%pass%'",
+    re.IGNORECASE
+)
+_RE_EDU_ILLITERATE_GUARD = re.compile(
+    r"\s+AND\s+education\s*!=\s*'illiterate'", re.IGNORECASE
+)
+_RE_EDU_LOWER_LIKE = re.compile(
+    r"LOWER\s*\(\s*education\s*\)\s+LIKE\s+'[^']*'", re.IGNORECASE
+)
+_RE_EDU_COL_LIKE = re.compile(r"\beducation\s+LIKE\s+'[^']*'", re.IGNORECASE)
+_RE_EDU_COL_EQ = re.compile(r"\beducation\s*=\s*'[^']*'", re.IGNORECASE)
+_RE_EDU_LEVEL_KEYWORDS = [
+    (re.compile(r"\bpost\s*graduate(?:s|d)?\b|\bpg\b", re.IGNORECASE), "Post Graduate"),
+    (re.compile(r"\bgraduate(?:s|d|ion)?\b", re.IGNORECASE),            "Graduate"),
+    (re.compile(r"\b12(?:th)?\s*(?:pass|class|std|standard)?\b|\bintermediate\b|\bhsc\b", re.IGNORECASE), "12 Pass"),
+    (re.compile(r"\b10(?:th)?\s*(?:pass|class|std|standard)?\b|\bmatric\b|\bssc\b", re.IGNORECASE),      "10 Pass"),
+    (re.compile(r"\b8(?:th)?\s*(?:pass|class|std|standard)?\b", re.IGNORECASE),                           "8 Pass"),
+    (re.compile(r"\b5(?:th)?\s*(?:pass|class|std|standard)?\b", re.IGNORECASE),                           "5 Pass"),
+    (re.compile(r"\bliterate\b|\bbasic\s+education\b", re.IGNORECASE),  "Literate"),
+    (re.compile(r"\billiterate\b|\buneducated\b", re.IGNORECASE),       "illiterate"),
+]
+
+# Tracks models already verified running this session — skips redundant HTTP checks
+_checked_models: set[str] = set()
+
+
+def _post_process_sql(sql: str, fuzzy_target: str | None = None) -> str:
+    """
+    Post-process LLM-generated SQL for the single flat citizen table.
+    """
+    # ── Normalize legacy multi-table qualifiers ──
+    for pat, repl in _RE_MEMBER_TABLE:
+        sql = pat.sub(repl, sql)
+
+    sql = _replace_outside_quotes("member_name", "name_en", sql)
+    sql = _replace_outside_quotes("father_name", "father_name_en", sql)
+    sql = _replace_outside_quotes("mother_name", "mother_name_en", sql)
+    sql = _replace_outside_quotes("spouse_name", "spouce_name_en", sql)
+    sql = _replace_outside_quotes("spouce_name", "spouce_name_en", sql)
+    sql = _replace_outside_quotes("bank_name", "bank", sql)
+    sql = _replace_outside_quotes("bank_account", "account_no", sql)
+    sql = _replace_outside_quotes("district", "district_name_eng", sql)
+    sql = _replace_outside_quotes("city", "city_name_eng", sql)
+    sql = _replace_outside_quotes("block", "block_name_eng", sql)
+    sql = _replace_outside_quotes("gram_panchayat", "gp_name_eng", sql)
+    sql = _replace_outside_quotes("village", "vill_name_eng", sql)
+    sql = _replace_outside_quotes("ward", "ward_name_eng", sql)
+    sql = _replace_outside_quotes("jan_aadhaar_number", "enrollment_id", sql)
+    sql = _replace_outside_quotes("mobile_number", "mobile_no", sql)
+    sql = _replace_outside_quotes("member_type", "mem_type", sql)
+
+    # Clean up multi-table qualifiers (e.g. member.age -> age)
+    sql = _RE_MULTI_TABLE_PREFIX.sub(r"\1", sql)
+
+    # ── Step 1: Free-text columns → LIKE '%val%' ──
     def text_replacer(match):
         col = match.group(1)
         val = match.group(2)
         return f"{col} LIKE '%{val}%'"
 
-    _FREE_TEXT_COLS = (
-        "member_name|father_name|mother_name|spouse_name|family_head_name"
-        "|caste|city|block|gram_panchayat|village|occupation"
-    )
-    sql = re.sub(
-        rf"\b((?:\w+\.)?(?:{_FREE_TEXT_COLS}))\s*=\s*'([^']+)'",
-        text_replacer, sql, flags=re.IGNORECASE,
-    )
-    sql = re.sub(
-        rf'\b((?:\w+\.)?(?:{_FREE_TEXT_COLS}))\s*=\s*"([^"]+)"',
-        text_replacer, sql, flags=re.IGNORECASE,
-    )
+    sql = _RE_FREE_TEXT_SQ.sub(text_replacer, sql)
+    sql = _RE_FREE_TEXT_DQ.sub(text_replacer, sql)
 
-    # ── Step 2: bank_name → UPPER(col) LIKE '%UPPER_VAL%' ───────────────────
-    # Bank names are stored inconsistently (UPPER, Title, mixed) in real data.
-    # Wrapping both sides in UPPER() guarantees a case-insensitive match.
+    # ── Step 1.0: Fuzzy Name Broadening ──
+    if fuzzy_target:
+        prefix = fuzzy_target[:3]
+        target_lower = fuzzy_target.lower()
+        def fuzzy_repl(match):
+            col_part = match.group(1)
+            val = match.group(2).strip()
+            from rapidfuzz.distance import JaroWinkler
+            score = JaroWinkler.similarity(target_lower, val.lower())
+            if score > 1.0:
+                score = score / 100.0
+            if score >= 0.60 or val.lower() in target_lower or target_lower in val.lower():
+                return f"{col_part} LIKE '%{prefix}%'"
+            return match.group(0)
+        sql = _RE_NAME_FUZZY.sub(fuzzy_repl, sql)
+
+    # ── Step 1.1: Caste IN Clause Expansion ──
+    def caste_in_replacer(match):
+        col = match.group(1)
+        in_content = match.group(2)
+        vals = [v[0] or v[1] for v in _RE_QUOTED_VAL.findall(in_content)]
+        if not vals:
+            return match.group(0)
+
+        all_conditions = []
+        for val in vals:
+            val_l = val.strip().lower()
+            matched_group = False
+            for group in _CASTE_GROUPS:
+                if val_l in group:
+                    matched_group = True
+                    for term in sorted(group, key=lambda x: len(x), reverse=True):
+                        formatted = term.title() if term.isascii() else term
+                        all_conditions.append(f"{col} LIKE '%{formatted}%'")
+                    break
+            if not matched_group:
+                all_conditions.append(f"{col} LIKE '%{val}%'")
+
+        return "(" + " OR ".join(all_conditions) + ")"
+
+    sql = _RE_CASTE_IN.sub(caste_in_replacer, sql)
+
+    # ── Step 1.2: Caste Bilingual Expansion ──
+    def caste_bilingual_replacer(match):
+        col = match.group(1)
+        val = match.group(2).strip()
+        val_l = val.lower()
+        for group in _CASTE_GROUPS:
+            if val_l in group:
+                conditions = []
+                for term in sorted(group, key=lambda x: len(x), reverse=True):
+                    formatted = term.title() if term.isascii() else term
+                    conditions.append(f"{col} LIKE '%{formatted}%'")
+                return "(" + " OR ".join(conditions) + ")"
+        return match.group(0)
+
+    sql = _RE_CASTE_LIKE.sub(caste_bilingual_replacer, sql)
+
+    # ── Step 2: bank → UPPER(col) LIKE '%UPPER_VAL%' ──
     def bank_replace_safe(match):
         col = match.group(1)
         val = match.group(2).strip()
         return f"UPPER({col}) LIKE '%{val.upper()}%'"
 
-    sql = re.sub(
-        r"\b((?:\w+\.)?bank_name)\s*=\s*'([^']+)'",
-        bank_replace_safe, sql, flags=re.IGNORECASE,
-    )
-    # Also normalize existing LIKE patterns that aren't already UPPER-wrapped
-    sql = re.sub(
-        r"\b((?:\w+\.)?bank_name)\s*LIKE\s*'%([^'%]+)%'",
+    sql = _RE_BANK_EQ.sub(bank_replace_safe, sql)
+    sql = _RE_BANK_LIKE1.sub(
         lambda m: (
             m.group(0) if m.group(0).upper().startswith("UPPER(")
             else f"UPPER({m.group(1)}) LIKE '%{m.group(2).strip().upper()}%'"
         ),
-        sql, flags=re.IGNORECASE,
+        sql,
     )
-    # Fix LIKE 'val' without wildcards (e.g. bank_name LIKE 'SBI')
-    sql = re.sub(
-        r"\b((?:\w+\.)?bank_name)\s*LIKE\s*'([^'%]+)'",
+    sql = _RE_BANK_LIKE2.sub(
         lambda m: (
             m.group(0) if m.group(0).upper().startswith("UPPER(")
             else f"UPPER({m.group(1)}) LIKE '%{m.group(2).strip().upper()}%'"
         ),
-        sql, flags=re.IGNORECASE,
+        sql,
     )
 
-    # ── Step 3: Categorical value normalization ───────────────────────────────
-    # The real dataset will have GEN/General/GENERAL/general, Widow/widow/WIDOW,
-    # Male/male/MALE, etc. Normalize everything to the canonical stored value.
+    # ── Step 2.5: bank IN (...) → UPPER(bank) IN (...) ──
+    def bank_in_replacer(match):
+        col = match.group(1)
+        in_content = match.group(2)
+        vals = [v[0] or v[1] for v in _RE_QUOTED_VAL.findall(in_content)]
+        new_vals = [f"'{v.strip().upper()}'" for v in vals]
+        return f"UPPER({col}) IN ({', '.join(new_vals)})"
+
+    sql = _RE_BANK_IN.sub(bank_in_replacer, sql)
+
+    # ── Step 3: Categorical value normalization ──
     def cat_replacer(match):
         col_raw = match.group(1)
         col = col_raw.lower()
@@ -128,81 +321,89 @@ def _post_process_sql(sql: str) -> str:
                 return f"{col_raw} = 'Female'"
 
         elif "caste_category" in col:
-            # All SC variants
             if val_l in ("sc", "scheduled caste", "dalit"):
                 return f"{col_raw} = 'SC'"
-            # All ST variants
             if val_l in ("st", "scheduled tribe", "tribal", "adivasi"):
                 return f"{col_raw} = 'ST'"
-            # All OBC variants
-            if val_l in ("obc", "other backward class", "other backward caste",
-                         "other backward", "backward class"):
+            if val_l in ("obc", "other backward class", "other backward caste", "other backward", "backward class"):
                 return f"{col_raw} = 'OBC'"
-            # All GEN variants — this is the most common mismatch
-            if val_l in ("gen", "general", "general category", "open",
-                         "unreserved", "ur", "forward", "forward caste"):
+            if val_l in ("gen", "general", "general category", "open", "unreserved", "ur", "forward", "forward caste"):
                 return f"{col_raw} = 'GEN'"
-            # Handle UPPER() already applied: SC/ST/OBC/GEN exact
             return f"{col_raw} = '{val.upper()}'"
 
         elif "marital_status" in col:
             if val_l in ("married",):
                 return f"{col_raw} = 'Married'"
-            if val_l in ("unmarried", "single", "never married", "bachelor",
-                         "spinster"):
+            if val_l in ("unmarried", "single", "never married", "bachelor", "spinster"):
                 return f"{col_raw} = 'Unmarried'"
             if val_l in ("widow", "widowed", "widower"):
                 return f"{col_raw} = 'Widow'"
 
         return match.group(0)
 
-    _CAT_COLS = r"gender|caste_category|marital_status"
-    sql = re.sub(
-        rf"\b((?:\w+\.)?(?:{_CAT_COLS}))\s*=\s*'([^']+)'",
-        cat_replacer, sql, flags=re.IGNORECASE,
-    )
-    sql = re.sub(
-        rf'\b((?:\w+\.)?(?:{_CAT_COLS}))\s*=\s*"([^"]+)"',
-        cat_replacer, sql, flags=re.IGNORECASE,
-    )
+    sql = _RE_CAT_EQ_SQ.sub(cat_replacer, sql)
+    sql = _RE_CAT_EQ_DQ.sub(cat_replacer, sql)
 
-    # ── Step 4 (new): Categorical LIKE → = ────────────────────────────────
-    # The LLM sometimes uses LIKE for exact-match categorical columns.
-    # gender, caste_category, marital_status must always use = not LIKE.
-    sql = re.sub(
-        r"\b((?:\w+\.)?gender)\s+LIKE\s+'%?(Male|Female)%?'",
-        lambda m: f"{m.group(1)} = '{m.group(2)}'",
-        sql, flags=re.IGNORECASE,
-    )
-    sql = re.sub(
-        r"\b((?:\w+\.)?caste_category)\s+LIKE\s+'%?(SC|ST|OBC|GEN)%?'",
-        lambda m: f"{m.group(1)} = '{m.group(2).upper()}'",
-        sql, flags=re.IGNORECASE,
-    )
-    sql = re.sub(
-        r"\b((?:\w+\.)?marital_status)\s+LIKE\s+'%?(Married|Unmarried|Widow)%?'",
-        lambda m: f"{m.group(1)} = '{m.group(2)}'",
-        sql, flags=re.IGNORECASE,
-    )
+    # ── Step 3.5: Categorical IN Clause Casing Normalization ──
+    def cat_in_replacer(match):
+        col_raw = match.group(1)
+        col = col_raw.lower()
+        in_content = match.group(2)
+        vals = [v[0] or v[1] for v in _RE_QUOTED_VAL.findall(in_content)]
 
-    # ── Step 4: education — 'illiterate' is stored lowercase; others Title Case ─
-    # Use LOWER() for illiterate to match regardless of DB casing.
-    # For all other education values use LIKE for partial/case-insensitive match.
+        new_vals = []
+        for val in vals:
+            val_l = val.strip().lower()
+            if "gender" in col:
+                if val_l in ("male", "m"):
+                    new_vals.append("'Male'")
+                elif val_l in ("female", "f"):
+                    new_vals.append("'Female'")
+                else:
+                    new_vals.append(f"'{val}'")
+            elif "caste_category" in col:
+                if val_l in ("sc", "scheduled caste", "dalit"):
+                    new_vals.append("'SC'")
+                elif val_l in ("st", "scheduled tribe", "tribal", "adivasi"):
+                    new_vals.append("'ST'")
+                elif val_l in ("obc", "other backward class", "other backward caste", "other backward", "backward class"):
+                    new_vals.append("'OBC'")
+                elif val_l in ("gen", "general", "general category", "open", "unreserved", "ur", "forward", "forward caste"):
+                    new_vals.append("'GEN'")
+                else:
+                    new_vals.append(f"'{val.upper()}'")
+            elif "marital_status" in col:
+                if val_l in ("married",):
+                    new_vals.append("'Married'")
+                elif val_l in ("unmarried", "single", "never married", "bachelor", "spinster"):
+                    new_vals.append("'Unmarried'")
+                elif val_l in ("widow", "widowed", "widower"):
+                    new_vals.append("'Widow'")
+                else:
+                    new_vals.append(f"'{val}'")
+            else:
+                new_vals.append(f"'{val}'")
+
+        return f"{col_raw} IN ({', '.join(new_vals)})"
+
+    sql = _RE_CAT_IN.sub(cat_in_replacer, sql)
+
+    # ── Step 4: Categorical LIKE → = ──
+    sql = _RE_GENDER_LIKE.sub(lambda m: f"{m.group(1)} = '{m.group(2)}'", sql)
+    sql = _RE_CAT_CAT_LIKE.sub(lambda m: f"{m.group(1)} = '{m.group(2).upper()}'", sql)
+    sql = _RE_MARITAL_LIKE.sub(lambda m: f"{m.group(1)} = '{m.group(2)}'", sql)
+
+    # ── Step 4.5: education — 'illiterate' lowercase, others Title Case ──
     def edu_replacer(match):
         col = match.group(1)
         val = match.group(2).strip()
         if val.lower() == "illiterate":
             return f"LOWER({col}) = 'illiterate'"
-        # For education already handled by Step 1 LIKE rewrite, this won't fire.
-        # This handles any remaining exact = 'Graduate' etc.
         return f"{col} LIKE '%{val}%'"
 
-    sql = re.sub(
-        r"\b((?:\w+\.)?education)\s*=\s*'([^']+)'",
-        edu_replacer, sql, flags=re.IGNORECASE,
-    )
+    sql = _RE_EDU_EQ.sub(edu_replacer, sql)
 
-    # ── Step 5: is_rural — DB stores INTEGER 0 (urban) or 1 (rural) ──────────
+    # ── Step 5: is_rural ──
     def rural_replacer(match):
         col = match.group(1)
         val = match.group(2).strip().lower().strip("'\"")
@@ -212,33 +413,21 @@ def _post_process_sql(sql: str) -> str:
             return f"{col} = 0"
         return match.group(0)
 
-    sql = re.sub(
-        r"\b((?:\w+\.)?is_rural)\s*(?:=|LIKE)\s*['\"]?(\w+)['\"]?",
-        rural_replacer, sql, flags=re.IGNORECASE,
-    )
+    sql = _RE_IS_RURAL.sub(rural_replacer, sql)
 
-    # ── Step 6: District casing normalisation (known districts only) ────────
+    # ── Step 6: District casing normalisation ──
     def district_exact_replacer(match: re.Match[str]) -> str:
         col = match.group(1)
         val = match.group(2).strip().lower()
-        canonical = _DISTRICT_CANONICAL.get(val)   # O(1) dict lookup
+        canonical = _DISTRICT_CANONICAL.get(val)
         if canonical:
             return f"{col} = '{canonical}'"
-        # Not a known district — Step 9 will redirect it
         return match.group(0)
 
-    sql = re.sub(
-        r"\b((?:\w+\.)?district)\s*=\s*'([^']+)'",
-        district_exact_replacer, sql, flags=re.IGNORECASE,
-    )
-    sql = re.sub(
-        r'\b((?:\w+\.)?district)\s*=\s*"([^"]+)"',
-        district_exact_replacer, sql, flags=re.IGNORECASE,
-    )
+    sql = _RE_DISTRICT_EQ_SQ.sub(district_exact_replacer, sql)
+    sql = _RE_DISTRICT_EQ_DQ.sub(district_exact_replacer, sql)
 
-    # ── Step 8 (new): District LIKE → = for known districts ──────────────
-    # Convert "district LIKE '%Jaipur%'" → "district = 'Jaipur'" when the
-    # stripped value is a known district, preventing partial-match false positives.
+    # ── Step 8: District LIKE → = ──
     def district_like_replacer(match: re.Match[str]) -> str:
         col = match.group(1)
         val = match.group(2).strip()
@@ -247,142 +436,240 @@ def _post_process_sql(sql: str) -> str:
             return f"{col} = '{canonical}'"
         return match.group(0)
 
-    sql = re.sub(
-        r"\b((?:\w+\.)?district)\s+LIKE\s+'%?([^'%]+?)%?'",
-        district_like_replacer, sql, flags=re.IGNORECASE,
-    )
+    sql = _RE_DISTRICT_LIKE.sub(district_like_replacer, sql)
+
+    # ── Step 8.5: Redirect district IN clauses containing non-district values ──
+    def district_in_replacer(match: re.Match[str]) -> str:
+        col = match.group(1)
+        in_content = match.group(2)
+        vals = [v[0] or v[1] for v in _RE_QUOTED_VAL.findall(in_content)]
+        if not vals:
+            return match.group(0)
+
+        has_non_district = any(v.lower() not in _DISTRICTS_LOWER for v in vals)
+
+        if has_non_district:
+            conditions = []
+            for val in vals:
+                val_l = val.strip().lower()
+                if val_l in _DISTRICTS_LOWER:
+                    canonical = _DISTRICT_CANONICAL[val_l]
+                    conditions.append(f"{col} = '{canonical}'")
+                else:
+                    conditions.append(f"(block_name_eng LIKE '%{val}%' OR vill_name_eng LIKE '%{val}%')")
+            return "(" + " OR ".join(conditions) + ")"
+        else:
+            new_vals = [f"'{_DISTRICT_CANONICAL[v.lower()]}'" for v in vals]
+            return f"{col} IN ({', '.join(new_vals)})"
+
+    sql = _RE_DISTRICT_IN.sub(district_in_replacer, sql)
 
     # ── Step 9: Redirect district → block/village for non-district locations ──
-    # (previously Step 7 — now uses module-level _DISTRICTS_LOWER)
-    redirect_pattern = (
-        r"\b((?:[A-Za-z_]\w*\.)?)"
-        r"district\s*(?:=\s*'([^']+)'|LIKE\s*'%([^'%]+)%')"
-    )
-
     def district_redirect_full(match: re.Match[str]) -> str:
-        prefix = match.group(1) or ""
-        val = (match.group(2) or match.group(3) or "").strip()
+        val = (match.group(1) or match.group(2) or "").strip()
         if not val or val.lower() in _DISTRICTS_LOWER:
             return match.group(0)
-        return f"({prefix}block LIKE '%{val}%' OR {prefix}village LIKE '%{val}%')"
+        return f"(block_name_eng LIKE '%{val}%' OR vill_name_eng LIKE '%{val}%')"
 
-    sql = re.sub(redirect_pattern, district_redirect_full, sql, flags=re.IGNORECASE)
+    sql = _RE_DISTRICT_REDIRECT.sub(district_redirect_full, sql)
 
-    # ── Steps 10-15 (new): Family member count post-processing ───────────────
+    # ── Steps 10-15: aggregates ──
+    sql = _RE_COUNT_MEMBER.sub("COUNT(*)", sql)
+    sql = _RE_FAMILY_COUNT.sub("COUNT(*) AS member_count", sql)
 
-    # Step 10: COUNT(member.member_id) → COUNT(*)
-    sql = re.sub(
-        r"COUNT\s*\(\s*member\.member_id\s*\)",
-        "COUNT(*)",
-        sql, flags=re.IGNORECASE,
-    )
+    # ── Clean up bank terms ──
+    sql = _RE_BANK_ACCOUNT_NO.sub("account_no", sql)
+    sql = _RE_BANK_ACCOUNT_NO2.sub("account_no", sql)
+    sql = _RE_BANK_ACCOUNT.sub("account_no", sql)
 
-    # Step 11: Fix broken AVG subquery alias (e.g. AVG(T2.member_count) when alias is T1).
-    # Detects the actual subquery alias from the AS clause and substitutes it.
-    def fix_avg_alias(sql_str: str) -> str:
-        inner_match = re.search(r'\)\s+AS\s+(\w+)\s*$', sql_str.rstrip(';'), re.IGNORECASE)
-        if inner_match:
-            correct_alias = inner_match.group(1)
-            sql_str = re.sub(
-                r'AVG\s*\(\s*(\w+)\.member_count\s*\)',
-                lambda m: (
-                    f"AVG({correct_alias}.member_count)"
-                    if m.group(1).lower() != correct_alias.lower()
-                    else m.group(0)
-                ),
-                sql_str, flags=re.IGNORECASE,
-            )
-        return sql_str
-
-    sql = fix_avg_alias(sql)
-
-    # Step 12: Rename misleading 'family_count' alias → 'member_count'
-    sql = re.sub(
-        r"COUNT\(\*\)\s+AS\s+family_count",
-        "COUNT(*) AS member_count",
-        sql, flags=re.IGNORECASE,
-    )
-
-    # Step 13 and Step 14 removed: family count queries now use only the member
-    # table (GROUP BY member.family_id) so family_id in SELECT is correct.
-    # No JOIN to family table means family_head_name is not available to substitute.
-
-    # Step 15: Remove unnecessary 'AS display_column' alias
-    sql = re.sub(
-        r"\b(\w+\.family_head_name)\s+AS\s+display_column\b",
-        r"\1",
-        sql, flags=re.IGNORECASE,
-    )
+    # Remove trailing comments
+    if ";" in sql:
+        parts = sql.split(";", 1)
+        sql = parts[0].strip() + ";"
 
     return sql
+
+
+def _is_streamlit() -> bool:
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        return get_script_run_ctx() is not None
+    except Exception:
+        return False
 
 
 def _fix_no_bank_sql(sql: str, question: str) -> str:
     """
-    Post-process SQL for "no bank account" / unbanked queries.
-    Ensures LEFT JOIN is used (not INNER JOIN / bare JOIN) and that
-    bank_details.bank_id IS NULL is included in the WHERE clause.
-    Called immediately after _post_process_sql in the generation loop.
+    Ensure "no bank account" queries filter by account_no IS NULL.
     """
-    import re
-
     if not any(w in question.lower() for w in _NO_BANK_WORDS):
         return sql
+        
+    # If the SQL already checks for account_no IS NULL, we're good
+    if "account_no is null" in sql.lower() or "bank is null" in sql.lower():
+        sql = re.sub(r"\bbank\s+is\s+null\b", "account_no IS NULL", sql, flags=re.IGNORECASE)
+        return sql
 
-    # ── Step 1: Inject bank_details LEFT JOIN if LLM omitted it entirely ─────
-    if "bank_details" not in sql.lower():
-        # BUG FIX: use a keyword-aware negative lookahead so SQL keywords like
-        # JOIN/WHERE/ON are not consumed as a table alias by the optional alias group.
-        _KW = r"(?!(?:JOIN|WHERE|ON|LEFT|RIGHT|INNER|OUTER|GROUP|ORDER|HAVING|LIMIT|SELECT|FROM)\b)"
-        sql = re.sub(
-            rf"\b(FROM\s+member(?:\s+(?:AS\s+)?{_KW}\w+)?)\b",
-            r"\1 LEFT JOIN bank_details ON bank_details.member_id = member.member_id",
-            sql, flags=re.IGNORECASE, count=1,
-        )
+    # Replace legacy checks
+    sql = re.sub(r"\bbank_details\.bank_id\s+is\s+null\b", "account_no IS NULL", sql, flags=re.IGNORECASE)
+    sql = re.sub(r"\bmember\.member_id\s+is\s+null\b", "account_no IS NULL", sql, flags=re.IGNORECASE)
 
-    # ── Step 2: Normalise all bank_details JOINs to LEFT JOIN ────────────────
-    # First promote INNER JOIN → LEFT JOIN explicitly.
-    sql = re.sub(
-        r"\bINNER\s+JOIN\s+bank_details\b",
-        "LEFT JOIN bank_details",
-        sql, flags=re.IGNORECASE,
-    )
-    # Replace any remaining bare/FULL/CROSS JOIN bank_details with LEFT JOIN.
-    # Then clean up double qualifiers (e.g. "LEFT LEFT JOIN").
-    sql = re.sub(r"\bJOIN\s+bank_details\b", "LEFT JOIN bank_details", sql, flags=re.IGNORECASE)
-    sql = re.sub(r"\bLEFT\s+LEFT\s+JOIN\b",  "LEFT JOIN",  sql, flags=re.IGNORECASE)
-    sql = re.sub(r"\bRIGHT\s+LEFT\s+JOIN\b", "RIGHT JOIN", sql, flags=re.IGNORECASE)
-    sql = re.sub(r"\bFULL\s+LEFT\s+JOIN\b",  "FULL JOIN",  sql, flags=re.IGNORECASE)
-
-    # ── Step 3: Add IS NULL check if missing ─────────────────────────────────
-    if "bank_details" in sql.lower() and "IS NULL" not in sql.upper():
+    if "account_no is null" not in sql.lower():
         if re.search(r"\bWHERE\b", sql, re.IGNORECASE):
             sql = re.sub(
                 r"\bWHERE\b",
-                "WHERE bank_details.bank_id IS NULL AND",
+                "WHERE account_no IS NULL AND",
                 sql, flags=re.IGNORECASE, count=1,
             )
         else:
-            # Try to insert before GROUP BY / ORDER BY / LIMIT
             injected = re.sub(
                 r"\b(GROUP\s+BY|ORDER\s+BY|LIMIT)\b",
-                r"WHERE bank_details.bank_id IS NULL \1",
+                r"WHERE account_no IS NULL \1",
                 sql, flags=re.IGNORECASE, count=1,
             )
-            if injected == sql:          # no clause found — append to end
-                sql = sql.rstrip(";") + " WHERE bank_details.bank_id IS NULL;"
+            if injected == sql:
+                sql = sql.rstrip(";") + " WHERE account_no IS NULL;"
             else:
                 sql = injected
 
-    # ── Step 4: Strip spurious member_type = 'MEM' the LLM adds ─────────────
-    if not any(w in question.lower() for w in _MEMBER_TYPE_WORDS):
-        sql = re.sub(
-            r"\s+AND\s+(?:\w+\.)?member_type\s*=\s*'MEM'",
-            "",
-            sql, flags=re.IGNORECASE,
-        )
+    return sql
+
+
+# Ordered education hierarchy (lowest → highest)
+_EDUCATION_LEVELS = [
+    "illiterate", "Literate", "5 Pass", "8 Pass",
+    "10 Pass", "12 Pass", "Graduate", "Post Graduate",
+]
+_EDUCATION_INDEX = {lvl.lower(): i for i, lvl in enumerate(_EDUCATION_LEVELS)}
+
+# Patterns that map NL fragments to their hierarchy level
+_EDU_LEVEL_KEYWORDS = [
+    (r"\bpost\s*graduate(?:s|d)?\b|\bpg\b",          "Post Graduate"),
+    (r"\bgraduate(?:s|d|ion)?\b",                      "Graduate"),
+    (r"\b12(?:th)?\s*(?:pass|class|std|standard)?\b|\bintermediate\b|\bhsc\b", "12 Pass"),
+    (r"\b10(?:th)?\s*(?:pass|class|std|standard)?\b|\bmatric\b|\bssc\b",      "10 Pass"),
+    (r"\b8(?:th)?\s*(?:pass|class|std|standard)?\b",                           "8 Pass"),
+    (r"\b5(?:th)?\s*(?:pass|class|std|standard)?\b",                           "5 Pass"),
+    (r"\bliterate\b|\bbasic\s+education\b",   "Literate"),
+    (r"\billiterate\b|\buneducated\b",         "illiterate"),
+]
+
+
+def _detect_edu_level(text: str) -> str | None:
+    """Return the canonical education level string matched in text, or None."""
+    for compiled_pat, level in _RE_EDU_LEVEL_KEYWORDS:
+        if compiled_pat.search(text):
+            return level
+    return None
+
+
+def _fix_education_sql(sql: str, question: str) -> str:
+    """
+    Deterministically rewrite any incorrect/overly-broad education filter in LLM-generated SQL
+    into a precise IN (...) clause drawn from the ordered education hierarchy.
+    """
+    sql_lower = sql.lower()
+
+    if "education" not in sql_lower:
+        return sql
+
+    edu_level = _detect_edu_level(question)
+    q_lower = question.lower()
+    is_above = bool(_RE_EDU_ABOVE.search(q_lower))
+    is_below = bool(_RE_EDU_BELOW.search(q_lower))
+
+    if not (edu_level and (is_above or is_below)):
+        broad_like = _RE_EDU_BROAD_LIKE.search(sql)
+        if broad_like:
+            replacement = "education IN ('5 Pass', '8 Pass', '10 Pass', '12 Pass', 'Graduate', 'Post Graduate')"
+            sql = sql[:broad_like.start()] + replacement + sql[broad_like.end():]
+            sql = _RE_EDU_ILLITERATE_GUARD.sub("", sql)
+        return sql
+
+    level_idx = _EDUCATION_INDEX.get(edu_level.lower())
+    if level_idx is None:
+        return sql
+
+    if is_above:
+        qualifying = [_EDUCATION_LEVELS[i] for i in range(level_idx, len(_EDUCATION_LEVELS))]
+    else:
+        qualifying = [_EDUCATION_LEVELS[i] for i in range(0, level_idx + 1)]
+
+    in_clause = "education IN (" + ", ".join(f"'{lvl}'" for lvl in qualifying) + ")"
+
+    sql = _RE_EDU_LOWER_LIKE.sub(in_clause, sql)
+    sql = _RE_EDU_COL_LIKE.sub(in_clause, sql)
+    sql = _RE_EDU_COL_EQ.sub(in_clause, sql)
+    sql = _RE_EDU_ILLITERATE_GUARD.sub("", sql)
+    sql = re.sub(
+        r"(education IN \([^)]+\))\s+AND\s+\1",
+        r"\1", sql, flags=re.IGNORECASE
+    )
 
     return sql
+
+
+# ── Module-level singletons — created once per process ───────────────────────
+# Objects with no I/O in __init__ are safe strict singletons.
+# FAISS stores are lazy-loaded but kept as singletons to avoid repeated disk reads.
+
+
+# ── Lazy singletons — created on first use, reused on every subsequent request ─
+# Using getter functions instead of module-level instantiation avoids failures
+# during import (e.g. circular imports when Streamlit re-imports app as a module).
+
+@functools.lru_cache(maxsize=None)
+def _get_fast_engine():
+    from llm.fast_path import FastPathEngine
+    return FastPathEngine()
+
+
+@functools.lru_cache(maxsize=None)
+def _get_prompt_builder():
+    return PromptBuilder()
+
+
+@functools.lru_cache(maxsize=None)
+def _get_generator():
+    return OllamaSqlGenerator()
+
+
+@functools.lru_cache(maxsize=None)
+def _get_validator():
+    return SQLValidator()
+
+
+@functools.lru_cache(maxsize=None)
+def _get_schema_store() -> FaissSchemaStore:
+    store = FaissSchemaStore()
+    store.build()
+    return store
+
+
+@functools.lru_cache(maxsize=None)
+def _get_few_shot_store() -> FaissFewShotStore:
+    store = FaissFewShotStore()
+    store.build()
+    return store
+
+
+# Cache store / semantic cache are singletons but can be invalidated via
+# invalidate_cache_singleton() when the user clears the cache.
+_cache_singleton: SemanticCache | None = None
+
+
+def _get_cache() -> SemanticCache:
+    global _cache_singleton
+    if _cache_singleton is None:
+        _cache_singleton = SemanticCache(FaissCacheStore())
+    return _cache_singleton
+
+
+def invalidate_cache_singleton() -> None:
+    """Reset the in-memory cache singleton so the next call creates a fresh one.
+    Must be called after deleting the on-disk FAISS cache files."""
+    global _cache_singleton
+    _cache_singleton = None
 
 
 def generate_sql_pipeline(
@@ -390,28 +677,148 @@ def generate_sql_pipeline(
     ask_model_pull: bool = True,
     include_optimization: bool = True,
     run_query_for_profile: bool = False,
+    bypass_cache: bool = False,
 ) -> PipelineOutput:
-    manager = OllamaModelManager()
-    manager.ensure_model(settings.sql_model, ask_permission=ask_model_pull)
-    manager.ensure_model(settings.embedding_model, ask_permission=ask_model_pull)
+    global _checked_models
+    if settings.sql_model not in _checked_models or settings.embedding_model not in _checked_models:
+        manager = OllamaModelManager()
+        if settings.sql_model not in _checked_models:
+            manager.ensure_model(settings.sql_model, ask_permission=ask_model_pull)
+            _checked_models.add(settings.sql_model)
+        if settings.embedding_model not in _checked_models:
+            manager.ensure_model(settings.embedding_model, ask_permission=ask_model_pull)
+            _checked_models.add(settings.embedding_model)
 
-    store = FaissSchemaStore()
-    store.build()
     normalized = normalize_query(question)
+    
+    # Fuzzy target extraction
+    is_fuzzy = is_fuzzy_intent(question)
+    fuzzy_target = None
+    if is_fuzzy:
+        target = extract_fuzzy_target(question)
+        if target and len(target) >= 3:
+            fuzzy_target = target
+        else:
+            is_fuzzy = False
+
+    # ── Tier 0: Fast Path Check ──
+    fast_sql = _get_fast_engine().generate_sql_fast(question)
+    if fast_sql:
+        optimization = None
+        if include_optimization and run_query_for_profile:
+            optimization = QueryOptimizer().profile(fast_sql, run_query=run_query_for_profile)
+            
+        return PipelineOutput(
+            question=question,
+            normalized_question=normalized.normalized,
+            query_corrections=normalized.corrections,
+            sql=fast_sql,
+            retrieved_tables=["citizen"],
+            retrieved_columns=["(fast_path)"],
+            confidence=1.0,
+            validation_errors=[],
+            optimization=optimization,
+            is_fuzzy=is_fuzzy,
+            fuzzy_target=fuzzy_target,
+            source="fast_path"
+        )
+
+    # ── Tier 1: Semantic Cache lookup ──
+    cached_sql = None
+    cache = _get_cache()
+    cache_store = cache.cache_store
+    if not bypass_cache:
+        cached_sql = cache.lookup(question)
+
+        # ── Tier 1.5: AST Parameter Swapping fallback ──
+        if not cached_sql and cache_store.index is not None and len(cache_store.registry) > 0:
+            try:
+                query_vector = cache_store.embedder.embed(question).reshape(1, -1)
+                scores, indexes = cache_store.index.search(query_vector, 1)
+                if len(scores) > 0 and len(indexes) > 0:
+                    score = float(scores[0][0])
+                    idx = int(indexes[0][0])
+                    if idx >= 0 and idx < len(cache_store.registry) and score >= 0.85:
+                        matched_entry = cache_store.registry[idx]
+                        swapped_sql = _get_fast_engine().swap_ast_parameters(
+                            matched_entry["sql"], matched_entry["question"], question
+                        )
+                        if swapped_sql:
+                            # Verify if the swapped query is valid against Whitelisted columns
+                            validator = SQLValidator()
+                            validation = validator.validate(
+                                swapped_sql,
+                                allowed_tables=["citizen"]
+                            )
+                            if validation.valid:
+                                optimization = None
+                                if include_optimization and run_query_for_profile:
+                                    optimization = QueryOptimizer().profile(swapped_sql, run_query=run_query_for_profile)
+                                return PipelineOutput(
+                                    question=question,
+                                    normalized_question=normalized.normalized,
+                                    query_corrections=normalized.corrections,
+                                    sql=swapped_sql,
+                                    retrieved_tables=["citizen"],
+                                    retrieved_columns=["(cache_swapped)"],
+                                    confidence=score,
+                                    validation_errors=[],
+                                    optimization=optimization,
+                                    is_fuzzy=is_fuzzy,
+                                    fuzzy_target=fuzzy_target,
+                                    source="cache_swapped"
+                                )
+            except Exception:
+                pass
+
+    if cached_sql:
+        # We got an exact semantic cache hit!
+        optimization = None
+        if include_optimization and run_query_for_profile:
+            optimization = QueryOptimizer().profile(cached_sql, run_query=run_query_for_profile)
+            
+        return PipelineOutput(
+            question=question,
+            normalized_question=normalized.normalized,
+            query_corrections=normalized.corrections,
+            sql=cached_sql,
+            retrieved_tables=["citizen"],
+            retrieved_columns=[],
+            confidence=1.0,
+            validation_errors=[],
+            optimization=optimization,
+            is_fuzzy=is_fuzzy,
+            fuzzy_target=fuzzy_target,
+            source="cache"
+        )
+
+    # 2. Cache Miss: Retrieve Schema Context and Dynamic Few-Shots
+    store = _get_schema_store()
     retrieval = SchemaRetriever(store).retrieve(normalized.normalized)
-    prompt_builder = PromptBuilder()
-    generator = OllamaSqlGenerator()
-    validator = SQLValidator()
+
+    few_shot_store = _get_few_shot_store()
+    few_shot_retriever = FewShotRetriever(few_shot_store)
+    retrieved_few_shots = few_shot_retriever.retrieve(normalized.normalized, top_k=3)
+
+    prompt_builder = _get_prompt_builder()
+    generator = _get_generator()
+    validator = _get_validator()
 
     previous_error: str | None = None
     sql = ""
     validation_errors: list[str] = []
     final_sql_is_valid = False
+    
     for _ in range(settings.max_retries):
-        prompt = prompt_builder.build(retrieval, previous_error=previous_error)
+        prompt = prompt_builder.build(
+            retrieval,
+            previous_error=previous_error,
+            few_shots=retrieved_few_shots
+        )
         sql = generator.generate(prompt)
-        sql = _post_process_sql(sql)
-        sql = _fix_no_bank_sql(sql, question)   # handles unbanked / no-account queries
+        sql = _post_process_sql(sql, fuzzy_target=fuzzy_target)
+        sql = _fix_no_bank_sql(sql, question)
+        sql = _fix_education_sql(sql, question)
         validation = validator.validate(
             sql,
             allowed_tables=retrieval.tables,
@@ -429,6 +836,10 @@ def generate_sql_pipeline(
         if validation.valid:
             optimization = QueryOptimizer().profile(sql, run_query=run_query_for_profile)
 
+    # Store successful SQL to semantic cache
+    if final_sql_is_valid and sql:
+        cache.store(question, sql)
+
     return PipelineOutput(
         question=question,
         normalized_question=normalized.normalized,
@@ -439,6 +850,9 @@ def generate_sql_pipeline(
         confidence=retrieval.confidence,
         validation_errors=validation_errors,
         optimization=optimization,
+        is_fuzzy=is_fuzzy,
+        fuzzy_target=fuzzy_target,
+        source="llm"
     )
 
 
@@ -447,22 +861,30 @@ def run_cli() -> None:
     parser.add_argument("question", nargs="*", help="Natural language question to convert into SQL.")
     parser.add_argument("--build-index", action="store_true", help="Force rebuild the FAISS schema index.")
     parser.add_argument("--seed-demo-db", action="store_true", help="Create and seed the SQLite demo database.")
-    parser.add_argument("--import-excel", help="Replace the local demo data with an Excel dummy dataset.")
+    parser.add_argument("--import-excel", help="Replace the local demo data with a custom Excel dataset.")
     parser.add_argument("--show-results", action="store_true", help="Display up to 20 matching database rows after generating SQL.")
     parser.add_argument("--no-explain", action="store_true", help="Skip EXPLAIN query plan generation.")
     parser.add_argument("--run-profile-query", action="store_true", help="Execute the generated SQL while profiling.")
+    parser.add_argument("--clear-cache", action="store_true", help="Clear the semantic query cache.")
+    parser.add_argument("--bypass-cache", action="store_true", help="Bypass the semantic query cache.")
     args = parser.parse_args()
 
+    if args.clear_cache:
+        import os
+        cache_path = settings.data_dir / "cache.faiss"
+        metadata_path = settings.data_dir / "cache_metadata.json"
+        if cache_path.exists():
+            os.remove(cache_path)
+        if metadata_path.exists():
+            os.remove(metadata_path)
+        print("Semantic cache cleared.")
+
     if args.seed_demo_db:
-        seed_demo_data()
-        print(f"Demo database ready at {settings.sqlite_path}")
+        import_excel_dataset("new_dataset/Jan_Aadhaar_500K_FINAL.xlsx")
+        print(f"Primary database ready at {settings.sqlite_path} loaded from Jan_Aadhaar_500K_FINAL.xlsx")
     if args.import_excel:
         report = import_excel_dataset(args.import_excel)
-        print(
-            f"Imported {report.members_loaded} members, {report.families_loaded} family records, "
-            f"and {report.bank_records_loaded} bank records from {report.source_name}."
-        )
-        print("This workbook has no scheme benefit or verification fields; those local tables are empty.")
+        print(f"Imported {report.rows_loaded} rows from {report.source_name}.")
 
     manager = OllamaModelManager()
     manager.ensure_model(settings.sql_model)
@@ -471,6 +893,8 @@ def run_cli() -> None:
     if args.build_index:
         FaissSchemaStore().build(force=True)
         print(f"FAISS schema index rebuilt at {settings.faiss_index_path}")
+        FaissFewShotStore().build(force=True)
+        print(f"FAISS few-shot index rebuilt at {settings.few_shot_faiss_path}")
 
     question = " ".join(args.question).strip()
     if not question:
@@ -480,6 +904,7 @@ def run_cli() -> None:
         ask_model_pull=False,
         include_optimization=not args.no_explain,
         run_query_for_profile=args.run_profile_query,
+        bypass_cache=args.bypass_cache,
     )
     print("\nGenerated SQL")
     print(output.sql)
@@ -488,6 +913,7 @@ def run_cli() -> None:
     print("\nRetrieved columns")
     print(", ".join(output.retrieved_columns))
     print(f"\nConfidence: {output.confidence}")
+    print(f"Source: {output.source.upper()}")
     if output.query_corrections:
         print("\nQuery spelling corrections")
         print(", ".join(f"{source} -> {target}" for source, target in output.query_corrections.items()))
@@ -496,11 +922,22 @@ def run_cli() -> None:
         print("\nValidation errors")
         print("; ".join(output.validation_errors))
     if args.show_results and output.sql:
-        preview = execute_select_preview(output.sql, max_rows=20)
-        print("\nMatching entries")
+        preview = execute_select_preview(
+            output.sql,
+            max_rows=20,
+            fuzzy_target=output.fuzzy_target,
+            is_fuzzy=output.is_fuzzy,
+        )
+        if output.is_fuzzy:
+            print(f"\nSimilarity matches for '{output.fuzzy_target}' (Jaro-Winkler >= 0.80)")
+        else:
+            print("\nMatching entries")
         print(preview.rows.to_string(index=False) if not preview.rows.empty else "No matching entries.")
         if preview.truncated:
-            print("Showing the first 20 rows only.")
+            if output.is_fuzzy:
+                print("Showing the first 20 similarity matches only.")
+            else:
+                print("Showing the first 20 rows only.")
     if output.optimization:
         print("\nExecution plan")
         print("\n".join(output.optimization.execution_plan))
@@ -510,19 +947,9 @@ def run_cli() -> None:
             print("\n".join(output.optimization.index_recommendations))
 
 
-def _is_streamlit() -> bool:
-    try:
-        from streamlit.runtime.scriptrunner import get_script_run_ctx
-
-        return get_script_run_ctx() is not None
-    except Exception:
-        return False
-
-
 if __name__ == "__main__":
     if _is_streamlit():
         from ui.streamlit_app import render
-
         render()
     else:
         run_cli()
